@@ -67,7 +67,19 @@ as $$
 declare
   invited_role text;
 begin
-  select role into invited_role from public.pending_invites where email = new.email;
+  -- Only the agency's own accounts may exist. Raising (rather than skipping
+  -- the profile row) aborts the auth.users insert itself, so an account from
+  -- any other domain, or one with no email at all, never gets a session —
+  -- policies that only ask "is this user authenticated?" would otherwise let
+  -- it straight in. Existing accounts are untouched: this runs on insert only.
+  if new.email is null or new.email !~* '^[^@\s]+@mngdp\.com$' then
+    raise exception 'Only @mngdp.com accounts can sign in to this system'
+      using errcode = '42501';
+  end if;
+
+  -- Invites are typed by hand and Azure may report the address in a different
+  -- case, so both sides are compared lower-cased.
+  select role into invited_role from public.pending_invites where lower(email) = lower(new.email);
 
   insert into public.profiles (id, email, full_name, role)
   values (
@@ -78,7 +90,7 @@ begin
   )
   on conflict (id) do nothing;
 
-  delete from public.pending_invites where email = new.email;
+  delete from public.pending_invites where lower(email) = lower(new.email);
 
   return new;
 end;
