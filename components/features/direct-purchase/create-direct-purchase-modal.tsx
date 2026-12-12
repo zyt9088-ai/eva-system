@@ -11,6 +11,7 @@ import { ModernDropdown } from "@/components/ui/modern-dropdown";
 import { UploadProgressBar } from "@/components/ui/upload-progress-bar";
 import { REASON_TYPE_OPTIONS } from "@/lib/direct-purchase-types";
 import { cleanPastedText, looksLikeGarbledPaste } from "@/lib/text-utils";
+import { parseAmount } from "@/lib/formatters";
 import { SaudiRiyalIcon } from "@/components/SaudiRiyalIcon";
 
 // Mirrors the direct-purchase-attachments bucket's file_size_limit in
@@ -63,7 +64,15 @@ export function CreateDirectPurchaseModal({ isOpen, onClose }: CreateDirectPurch
     },
   });
 
-  const employeeOptions = employees.map((emp: any) => ({
+  // The department manager signs off on the request, so the requester can
+  // never be offered as their own approver.
+  const requesterEmail = (profile?.email || "").trim().toLowerCase();
+  const isRequesterEmail = (email?: string | null) =>
+    Boolean(requesterEmail) && (email || "").trim().toLowerCase() === requesterEmail;
+
+  const parsedCost = parseAmount(estimatedCost);
+
+  const employeeOptions = employees.filter((emp: { email?: string | null }) => !isRequesterEmail(emp.email)).map((emp: any) => ({
     value: emp.email,
     label: emp.name,
     badge: emp.department || "عام",
@@ -145,8 +154,7 @@ export function CreateDirectPurchaseModal({ isOpen, onClose }: CreateDirectPurch
       return;
     }
 
-    const cleanCost = estimatedCost.toString().replace(/,/g, ".").replace(/[^0-9.]/g, "");
-    const costNum = parseFloat(cleanCost);
+    const costNum = parsedCost;
     if (isNaN(costNum) || costNum <= 0) {
       toast.error("يرجى إدخال تكلفة تقديرية صحيحة");
       return;
@@ -154,6 +162,11 @@ export function CreateDirectPurchaseModal({ isOpen, onClose }: CreateDirectPurch
 
     if (!deptManagerEmail) {
       toast.error("يرجى اختيار مدير الإدارة الطالبة للاعتماد");
+      return;
+    }
+
+    if (isRequesterEmail(deptManagerEmail)) {
+      toast.error("لا يمكن اختيار صاحب الطلب مديراً للإدارة المعتمد — اختر مديرك المباشر");
       return;
     }
 
@@ -348,7 +361,20 @@ export function CreateDirectPurchaseModal({ isOpen, onClose }: CreateDirectPurch
                   <SaudiRiyalIcon size={18} className="text-[#C5A059]" />
                 </div>
               </div>
-              {parseFloat(estimatedCost.toString().replace(/,/g, ".")) > 50000 && (
+              {estimatedCost.trim() !== "" &&
+                (isNaN(parsedCost) ? (
+                  <p className="text-[11px] font-bold text-red-600 mt-1.5">
+                    المبلغ غير مفهوم — اكتب الأرقام فقط، مثل 120000 أو 63155,32
+                  </p>
+                ) : (
+                  <p className="text-[11px] font-bold text-gray-500 mt-1.5">
+                    المبلغ الذي سيُحفظ:{" "}
+                    <span className="text-[#0D4435]">
+                      {parsedCost.toLocaleString("en-US", { maximumFractionDigits: 2 })} ريال
+                    </span>
+                  </p>
+                ))}
+              {parsedCost > 50000 && (
                 <p className="text-[11px] font-bold text-amber-700 mt-1.5 flex items-center gap-1">
                   <AlertTriangle size={12} /> نظراً لأن المبلغ يتجاوز 50,000 ريال، سيتم تحويل الطلب تلقائياً إلى لجنة الشراء المباشر بعد مراجعة الأخصائي.
                 </p>

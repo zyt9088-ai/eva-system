@@ -11,6 +11,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { UploadProgressBar } from "@/components/ui/upload-progress-bar";
 import { REASON_TYPE_OPTIONS, DirectPurchaseRequest } from "@/lib/direct-purchase-types";
 import { SaudiRiyalIcon } from "@/components/SaudiRiyalIcon";
+import { parseAmount } from "@/lib/formatters";
 
 // Mirrors the direct-purchase-attachments bucket's file_size_limit in
 // supabase/migrations/20260823_direct_purchase.sql.
@@ -93,7 +94,15 @@ export function EditDirectPurchaseModal({ request, isOpen, onClose }: EditDirect
     },
   });
 
-  const employeeOptions = employees.map((emp: any) => ({
+  // The department manager signs off on the request, so its requester can
+  // never be offered as their own approver — also when an admin edits it.
+  const requesterEmail = (request.requester_email || "").trim().toLowerCase();
+  const isRequesterEmail = (email?: string | null) =>
+    Boolean(requesterEmail) && (email || "").trim().toLowerCase() === requesterEmail;
+
+  const parsedCost = parseAmount(estimatedCost);
+
+  const employeeOptions = employees.filter((emp: { email?: string | null }) => !isRequesterEmail(emp.email)).map((emp: any) => ({
     value: emp.email,
     label: emp.name,
     badge: emp.department || "عام",
@@ -176,7 +185,12 @@ export function EditDirectPurchaseModal({ request, isOpen, onClose }: EditDirect
       return;
     }
 
-    const normalizedCost = Number(estimatedCost.replace(/,/g, "."));
+    if (isRequesterEmail(deptManagerEmail)) {
+      toast.error("لا يمكن اختيار صاحب الطلب مديراً للإدارة المعتمد — اختر مديره المباشر");
+      return;
+    }
+
+    const normalizedCost = parsedCost;
     if (isNaN(normalizedCost) || normalizedCost <= 0) {
       toast.error("يرجى إدخال مبلغ تقديري صحيح");
       return;
@@ -336,7 +350,9 @@ export function EditDirectPurchaseModal({ request, isOpen, onClose }: EditDirect
                     value={estimatedCost}
                     onChange={(e) => {
                       const val = e.target.value;
-                      if (/^[0-9]*[.,]?[0-9]*$/.test(val) || val === "") {
+                      // Digits (Western or Arabic-Indic) and separators only;
+                      // parseAmount works out which separator is the decimal.
+                      if (/^[0-9٠-٩۰-۹.,٫٬ ]*$/.test(val)) {
                         setEstimatedCost(val);
                       }
                     }}
@@ -347,6 +363,19 @@ export function EditDirectPurchaseModal({ request, isOpen, onClose }: EditDirect
                     <SaudiRiyalIcon size={16} className="text-[#C5A059]" />
                   </div>
                 </div>
+                {estimatedCost.trim() !== "" &&
+                  (isNaN(parsedCost) ? (
+                    <p className="text-[11px] font-bold text-red-600 mt-1.5">
+                      المبلغ غير مفهوم — اكتب الأرقام فقط، مثل 120000 أو 63155,32
+                    </p>
+                  ) : (
+                    <p className="text-[11px] font-bold text-gray-500 mt-1.5">
+                      المبلغ الذي سيُحفظ:{" "}
+                      <span className="text-[#0D4435]">
+                        {parsedCost.toLocaleString("en-US", { maximumFractionDigits: 2 })} ريال
+                      </span>
+                    </p>
+                  ))}
               </div>
 
               <div>
