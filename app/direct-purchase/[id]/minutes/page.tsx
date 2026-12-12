@@ -21,7 +21,7 @@ import {
 import { openDirectPurchaseAttachment } from "@/lib/direct-purchase-attachments";
 import { notifyDirectPurchase } from "@/lib/direct-purchase-notify";
 import { SaudiRiyalIcon } from "@/components/SaudiRiyalIcon";
-import { formatDateTime } from "@/lib/formatters";
+import { formatDateTime, parseAmount } from "@/lib/formatters";
 
 type Attendee = {
   name: string;
@@ -169,7 +169,7 @@ function MinutesSheet({ request }: { request: DirectPurchaseRequest }) {
           committee_meeting_date: meetingDate || null,
           committee_meeting_place: meetingPlace.trim() || null,
           intake_method: intakeMethod,
-          budget_amount: parseFloat(budgetAmount) || request.estimated_cost,
+          budget_amount: parseAmount(budgetAmount) || request.estimated_cost,
           committee_overview: overviewText.trim(),
           committee_recommendation: recommendation,
           committee_recommendation_reasons: recommendationReasons.trim(),
