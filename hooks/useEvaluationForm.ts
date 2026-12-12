@@ -163,13 +163,30 @@ export function useEvaluationForm(evaluations: any[], setEvaluations: any, saveE
     });
   };
 
+  // EVF scores are weighted by these numbers, so anything other than exactly
+  // 100 skews every vendor's final score (finding #13 in
+  // docs/security-remediation-plan.md). The tolerance absorbs float sums such
+  // as 33.3 + 33.3 + 33.4.
+  const rejectBadEvfWeights = () => {
+    if (form.type !== "EVF" || Math.abs(currentTotalWeight - 100) < 0.01) return false;
+    toast.error(
+      `يجب أن يكون مجموع أوزان المعايير 100% (المجموع الحالي ${Math.round(currentTotalWeight * 100) / 100}%)`,
+    );
+    return true;
+  };
+
   const handleCreateRequest = (e: any) => {
     e.preventDefault();
+    if (rejectBadEvfWeights()) return;
     setStep(2);
   };
 
   const handleFinalSave = (e: any) => {
     e.preventDefault();
+    if (rejectBadEvfWeights()) {
+      setStep(1);
+      return;
+    }
     if (editingEval) {
       const updatedEntry = {
         ...editingEval,
