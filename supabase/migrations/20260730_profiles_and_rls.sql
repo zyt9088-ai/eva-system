@@ -135,6 +135,22 @@ create policy "admin manages profiles" on public.profiles
   for update to authenticated using (public.is_admin()) with check (public.is_admin());
 
 -- 4. evaluations + child tables ---------------------------------------------
+-- Leftover "Allow All" policies (role public, every command, using true) were
+-- found on these tables in production — created by hand during early setup,
+-- outside this file. Policies are OR-ed together, so each one silently
+-- overrode every policy below and let anyone holding the public anon key,
+-- signed in or not, read, change or delete every evaluation. Drop them so only
+-- the policies in this file apply.
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['evaluations', 'vendors', 'evaluators', 'evf_criteria', 'evaluated_items']
+  loop
+    execute format('drop policy if exists "Allow All" on public.%I', t);
+  end loop;
+end $$;
+
 -- No policies for `anon`: the public /eval/[id] link goes through server-side
 -- API routes using the service_role key, which bypasses RLS entirely.
 -- Child tables stay readable by any authenticated user — employees need
@@ -294,6 +310,40 @@ create policy "org can read vendor attachments" on storage.objects
       )
     )
   );
+
+-- 8. legacy tables: vendor_scores, pm_exclusions ---------------------------
+-- Not created by these migrations and never written by the app: scores live in
+-- evaluations.item_evaluations, and hooks/useEvaluations.ts only embeds this
+-- table in its select (mapEvaluationRow ignores it). It was found carrying an
+-- "Allow All" policy for role public (anon included), so anyone holding the
+-- public anon key could read, change or delete it. Lock it down: the open
+-- policy goes, admins keep read access for reference, and no write policy
+-- exists. The existing rows are kept. Guarded so the file still runs on a
+-- project where the table doesn't exist.
+do $$
+begin
+  if to_regclass('public.vendor_scores') is not null then
+    execute 'alter table public.vendor_scores enable row level security';
+    execute 'drop policy if exists "Allow All" on public.vendor_scores';
+    execute 'drop policy if exists "admin can read vendor scores" on public.vendor_scores';
+    execute 'create policy "admin can read vendor scores" on public.vendor_scores
+      for select to authenticated using (public.is_admin())';
+  end if;
+end $$;
+
+-- pm_exclusions: same story — not part of this app (no code or migration has
+-- ever referenced it), found in production with the same "Allow All" policy
+-- for role public. Locked down the same way; its rows are kept.
+do $$
+begin
+  if to_regclass('public.pm_exclusions') is not null then
+    execute 'alter table public.pm_exclusions enable row level security';
+    execute 'drop policy if exists "Allow All" on public.pm_exclusions';
+    execute 'drop policy if exists "admin can read pm exclusions" on public.pm_exclusions';
+    execute 'create policy "admin can read pm exclusions" on public.pm_exclusions
+      for select to authenticated using (public.is_admin())';
+  end if;
+end $$;
 
 -- 5. seed the first admin --------------------------------------------------
 -- update public.profiles set role = 'admin' where email = 'your-email@yourdomain.com';
