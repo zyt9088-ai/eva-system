@@ -151,81 +151,150 @@ begin
   end loop;
 end $$;
 
--- No policies for `anon`: the public /eval/[id] link goes through server-side
--- API routes using the service_role key, which bypasses RLS entirely.
--- Child tables stay readable by any authenticated user — employees need
--- this to find evaluations where they're listed as an evaluator (matched by
--- email at query time in /my-tasks). `evaluations` itself is isolated by
--- creator below instead of the same blanket policy.
-do $$
-declare
-  t text;
-begin
-  foreach t in array array['evaluations', 'vendors', 'evaluators', 'evf_criteria', 'evaluated_items']
-  loop
-    if t <> 'evaluations' then
-      execute format('drop policy if exists "authenticated can read" on public.%I', t);
-      execute format(
-        'create policy "authenticated can read" on public.%I for select to authenticated using (true)',
-        t
-      );
-    end if;
-
-    execute format('drop policy if exists "admin and specialist can write" on public.%I', t);
-    execute format(
-      'create policy "admin and specialist can write" on public.%I for insert to authenticated with check (public.is_admin() or exists (select 1 from public.profiles where id = auth.uid() and role = ''specialist''))',
-      t
-    );
-
-    execute format('drop policy if exists "admin and specialist can update" on public.%I', t);
-    execute format(
-      'create policy "admin and specialist can update" on public.%I for update to authenticated using (public.is_admin() or exists (select 1 from public.profiles where id = auth.uid() and role = ''specialist'')) with check (public.is_admin() or exists (select 1 from public.profiles where id = auth.uid() and role = ''specialist''))',
-      t
-    );
-  end loop;
-end $$;
-
--- Requests are isolated by owner: admin sees everything, specialist sees
--- only what they created. Anyone (any role) whose email matches an
--- evaluator on the request can still read it — needed for /my-tasks, and
--- for an admin/specialist who's themselves listed as a committee member.
+-- No policies for `anon`: the evaluator page (/eval/[id]) goes through
+-- server-side API routes that require a signed-in session.
+--
+-- Every request is isolated by its owner (finding #6 in
+-- docs/security-remediation-plan.md). Before this, the child tables were
+-- readable by every signed-in employee and writable by every specialist,
+-- whoever owned the request, and any specialist could update any request.
+--   read          admin, the specialist who created the request, or anyone
+--                 whose email matches an evaluator on it (/my-tasks,
+--                 /eval/[id], and staff who sit on someone else's committee).
+--   insert/update admin, or the specialist who created the request.
+--   delete        the request itself: admin only. Its child rows: admin or
+--                 the creating specialist, because editing a request replaces
+--                 them (delete + re-insert), which is not deleting it.
+-- Evaluator submissions are written by app/api/public-eval/[id]/submit with
+-- the service_role key after it checks the caller, so evaluators need no
+-- write access here.
 alter table public.evaluations add column if not exists created_by uuid references auth.users (id) on delete set null;
 
+create or replace function public.is_specialist()
+returns boolean
+language sql
+security definer set search_path = public
+stable
+as $$
+  select exists (
+    select 1 from public.profiles where id = auth.uid() and role = 'specialist'
+  );
+$$;
+
+-- The child-table policies have to look at the parent request, and the
+-- parent's read policy looks at evaluators. Written as plain subqueries the
+-- two would call each other forever ("infinite recursion detected in
+-- policy"). These helpers run as the table owner, so the lookups inside them
+-- skip RLS and the loop never starts. They only ever answer for the caller
+-- (auth.uid()), so exposing them reveals nothing the caller can't already see.
+create or replace function public.is_listed_evaluator(eval_id uuid)
+returns boolean
+language sql
+security definer set search_path = public
+stable
+as $$
+  select exists (
+    select 1 from public.evaluators e
+    join public.profiles p on p.id = auth.uid()
+    where e.evaluation_id = eval_id
+      and e.email = p.email
+  );
+$$;
+
+create or replace function public.can_manage_evaluation(eval_id uuid)
+returns boolean
+language sql
+security definer set search_path = public
+stable
+as $$
+  select public.is_admin()
+    or (
+      public.is_specialist()
+      and exists (
+        select 1 from public.evaluations
+        where id = eval_id and created_by = auth.uid()
+      )
+    );
+$$;
+
+create or replace function public.can_read_evaluation(eval_id uuid)
+returns boolean
+language sql
+security definer set search_path = public
+stable
+as $$
+  select public.can_manage_evaluation(eval_id) or public.is_listed_evaluator(eval_id);
+$$;
+
+-- evaluations itself checks its own columns directly rather than calling
+-- can_manage_evaluation(id): that helper looks the row up again, and on
+-- insert ... returning (supabase-js .insert().select()) the row being
+-- inserted isn't visible to it yet, so the creator would be refused.
 drop policy if exists "authenticated can read" on public.evaluations;
 drop policy if exists "role scoped read" on public.evaluations;
 create policy "role scoped read" on public.evaluations
   for select to authenticated using (
     public.is_admin()
-    or (
-      created_by = auth.uid()
-      and exists (select 1 from public.profiles where id = auth.uid() and role = 'specialist')
-    )
-    or exists (
-      select 1 from public.evaluators e
-      join public.profiles p on p.id = auth.uid()
-      where e.evaluation_id = evaluations.id
-        and e.email = p.email
-    )
+    or (created_by = auth.uid() and public.is_specialist())
+    or public.is_listed_evaluator(id)
   );
+
+drop policy if exists "admin and specialist can write" on public.evaluations;
+drop policy if exists "owner can insert" on public.evaluations;
+create policy "owner can insert" on public.evaluations
+  for insert to authenticated with check (
+    public.is_admin() or (created_by = auth.uid() and public.is_specialist())
+  );
+
+-- The with check also stops a specialist handing their request to someone
+-- else by rewriting created_by.
+drop policy if exists "admin and specialist can update" on public.evaluations;
+drop policy if exists "owner can update" on public.evaluations;
+create policy "owner can update" on public.evaluations
+  for update to authenticated
+  using (public.is_admin() or (created_by = auth.uid() and public.is_specialist()))
+  with check (public.is_admin() or (created_by = auth.uid() and public.is_specialist()));
 
 -- Only admin can permanently delete a whole evaluation request.
 drop policy if exists "admin can delete" on public.evaluations;
 create policy "admin can delete" on public.evaluations
   for delete to authenticated using (public.is_admin());
 
--- Child rows (vendors/evaluators/criteria/items) can be deleted by admin OR
--- specialist, because editing a request replaces these rows (delete +
--- re-insert) — this is NOT the same as permanently deleting a request.
+-- Child tables: every rule follows the parent request.
 do $$
 declare
   t text;
 begin
   foreach t in array array['vendors', 'evaluators', 'evf_criteria', 'evaluated_items']
   loop
+    -- names used by earlier versions of this file
+    execute format('drop policy if exists "authenticated can read" on public.%I', t);
+    execute format('drop policy if exists "admin and specialist can write" on public.%I', t);
+    execute format('drop policy if exists "admin and specialist can update" on public.%I', t);
     execute format('drop policy if exists "admin can delete" on public.%I', t);
     execute format('drop policy if exists "admin and specialist can delete" on public.%I', t);
+
+    execute format('drop policy if exists "read with the evaluation" on public.%I', t);
     execute format(
-      'create policy "admin and specialist can delete" on public.%I for delete to authenticated using (public.is_admin() or exists (select 1 from public.profiles where id = auth.uid() and role = ''specialist''))',
+      'create policy "read with the evaluation" on public.%I for select to authenticated using (public.can_read_evaluation(evaluation_id))',
+      t
+    );
+
+    execute format('drop policy if exists "evaluation owner can insert" on public.%I', t);
+    execute format(
+      'create policy "evaluation owner can insert" on public.%I for insert to authenticated with check (public.can_manage_evaluation(evaluation_id))',
+      t
+    );
+
+    execute format('drop policy if exists "evaluation owner can update" on public.%I', t);
+    execute format(
+      'create policy "evaluation owner can update" on public.%I for update to authenticated using (public.can_manage_evaluation(evaluation_id)) with check (public.can_manage_evaluation(evaluation_id))',
+      t
+    );
+
+    execute format('drop policy if exists "evaluation owner can delete" on public.%I', t);
+    execute format(
+      'create policy "evaluation owner can delete" on public.%I for delete to authenticated using (public.can_manage_evaluation(evaluation_id))',
       t
     );
   end loop;
@@ -275,9 +344,12 @@ on conflict (id) do update set
 -- project, and the SQL editor's role doesn't own that table — don't try to
 -- toggle it here (fails with "must be owner of table objects").
 
--- admin/specialist upload; readable by admin/specialist or anyone whose
--- email matches an evaluator on the evaluation the file belongs to (path is
--- "{evaluation_id}/{uuid}.pdf", so the first path segment is the evaluation id).
+-- admin/specialist upload; read and delete follow the evaluation the file
+-- belongs to, the same as its vendor rows (path is
+-- "{evaluation_id}/{uuid}.pdf", so the first path segment is the evaluation
+-- id). The id is compared as text rather than cast to uuid, so an object
+-- whose folder isn't a uuid simply matches nothing instead of failing the
+-- whole query.
 drop policy if exists "staff can upload vendor attachments" on storage.objects;
 create policy "staff can upload vendor attachments" on storage.objects
   for insert to authenticated with check (
@@ -285,11 +357,22 @@ create policy "staff can upload vendor attachments" on storage.objects
     and (public.is_admin() or exists (select 1 from public.profiles where id = auth.uid() and role = 'specialist'))
   );
 
+-- Before, any specialist could delete any request's files and read every
+-- vendor's proposal; now only the request's owner (or admin) can.
 drop policy if exists "staff can delete vendor attachments" on storage.objects;
 create policy "staff can delete vendor attachments" on storage.objects
   for delete to authenticated using (
     bucket_id = 'vendor-attachments'
-    and (public.is_admin() or exists (select 1 from public.profiles where id = auth.uid() and role = 'specialist'))
+    and (
+      public.is_admin()
+      or exists (
+        select 1 from public.evaluations ev
+        -- must be storage.objects.name (i.e. "objects.name"), not a bare
+        -- `name`, so it can't be read as a column of the subquery's tables.
+        where ev.id::text = (storage.foldername(objects.name))[1]
+          and public.can_manage_evaluation(ev.id)
+      )
+    )
   );
 
 drop policy if exists "org can read vendor attachments" on storage.objects;
@@ -298,15 +381,11 @@ create policy "org can read vendor attachments" on storage.objects
     bucket_id = 'vendor-attachments'
     and (
       public.is_admin()
-      or exists (select 1 from public.profiles where id = auth.uid() and role = 'specialist')
       or exists (
-        select 1 from public.evaluators e
-        join public.profiles p on p.id = auth.uid()
-        -- must be storage.objects.name (i.e. "objects.name") — evaluators also
-        -- has a `name` column (the evaluator's own name), which shadows the
-        -- intended file-path column if left unqualified.
-        where e.evaluation_id::text = (storage.foldername(objects.name))[1]
-          and e.email = p.email
+        select 1 from public.evaluations ev
+        -- objects.name, not a bare `name`: see the delete policy above.
+        where ev.id::text = (storage.foldername(objects.name))[1]
+          and public.can_read_evaluation(ev.id)
       )
     )
   );
