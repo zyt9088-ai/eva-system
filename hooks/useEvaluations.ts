@@ -243,22 +243,25 @@ export function useEvaluations() {
         if (evaluatorsError) throw evaluatorsError;
       }
 
-      // 4. Insert Criteria / Items
+      // 4. Insert Criteria / Items — checked for the same reason: a request
+      // saved without them can't be evaluated.
       if (newEval.type === "EVF" && newEval.evfCriteria?.length > 0) {
-        await supabase.from("evf_criteria").insert(
+        const { error: criteriaError } = await supabase.from("evf_criteria").insert(
           newEval.evfCriteria.map((c) => ({
             evaluation_id: evalId,
             title: c.title,
             weight: c.weight,
           }))
         );
+        if (criteriaError) throw criteriaError;
       } else if (newEval.evaluatedItems?.length > 0) {
-        await supabase.from("evaluated_items").insert(
+        const { error: itemsError } = await supabase.from("evaluated_items").insert(
           newEval.evaluatedItems.map((item) => ({
             evaluation_id: evalId,
             item_name: item,
           }))
         );
+        if (itemsError) throw itemsError;
       }
 
       return { evData, attachmentFailures };
@@ -296,13 +299,25 @@ export function useEvaluations() {
       if (evError) throw evError;
 
       // Vendors/evaluators/criteria/items are replaced wholesale to reflect
-      // the edited lists (same shape the create flow inserts them in).
-      await supabase.from("vendors").delete().eq("evaluation_id", evalId);
+      // the edited lists (same shape the create flow inserts them in). Every
+      // step is checked and stops the save at the first failure: carrying on
+      // used to report success over a request left with no evaluators or no
+      // criteria. This still isn't one transaction (finding #18 in
+      // docs/security-remediation-plan.md), but the failure is now visible.
+      const { error: vendorsDeleteError } = await supabase
+        .from("vendors")
+        .delete()
+        .eq("evaluation_id", evalId);
+      if (vendorsDeleteError) throw vendorsDeleteError;
       const attachmentFailures = await insertVendorsWithAttachments(evalId, updatedEval.vendors);
 
-      await supabase.from("evaluators").delete().eq("evaluation_id", evalId);
+      const { error: evaluatorsDeleteError } = await supabase
+        .from("evaluators")
+        .delete()
+        .eq("evaluation_id", evalId);
+      if (evaluatorsDeleteError) throw evaluatorsDeleteError;
       if (updatedEval.evaluators?.length > 0) {
-        await supabase.from("evaluators").insert(
+        const { error: evaluatorsError } = await supabase.from("evaluators").insert(
           updatedEval.evaluators.map((e) => ({
             evaluation_id: evalId,
             name: e.name,
@@ -310,28 +325,39 @@ export function useEvaluations() {
             is_pm: e.isPM || false,
           }))
         );
+        if (evaluatorsError) throw evaluatorsError;
       }
 
       if (updatedEval.type === "EVF") {
-        await supabase.from("evf_criteria").delete().eq("evaluation_id", evalId);
+        const { error: criteriaDeleteError } = await supabase
+          .from("evf_criteria")
+          .delete()
+          .eq("evaluation_id", evalId);
+        if (criteriaDeleteError) throw criteriaDeleteError;
         if (updatedEval.evfCriteria?.length > 0) {
-          await supabase.from("evf_criteria").insert(
+          const { error: criteriaError } = await supabase.from("evf_criteria").insert(
             updatedEval.evfCriteria.map((c) => ({
               evaluation_id: evalId,
               title: c.title,
               weight: c.weight,
             }))
           );
+          if (criteriaError) throw criteriaError;
         }
       } else {
-        await supabase.from("evaluated_items").delete().eq("evaluation_id", evalId);
+        const { error: itemsDeleteError } = await supabase
+          .from("evaluated_items")
+          .delete()
+          .eq("evaluation_id", evalId);
+        if (itemsDeleteError) throw itemsDeleteError;
         if (updatedEval.evaluatedItems?.length > 0) {
-          await supabase.from("evaluated_items").insert(
+          const { error: itemsError } = await supabase.from("evaluated_items").insert(
             updatedEval.evaluatedItems.map((item) => ({
               evaluation_id: evalId,
               item_name: item,
             }))
           );
+          if (itemsError) throw itemsError;
         }
       }
 
