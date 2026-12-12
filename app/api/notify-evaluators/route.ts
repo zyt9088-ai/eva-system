@@ -1,8 +1,37 @@
 import { NextRequest, NextResponse } from "next/server";
 import { resend, RESEND_FROM_EMAIL } from "@/lib/resend";
-import { supabaseAdmin } from "@/lib/supabase/admin";
+import { createClient } from "@/lib/supabase/server";
+import { escapeHtml } from "@/lib/html";
 
 export async function POST(request: NextRequest) {
+  // Only staff send evaluation requests, and only for an evaluation their own
+  // session can read — the query below goes through RLS, so a specialist can
+  // never mail the evaluators of someone else's request.
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return NextResponse.json(
+      { success: false, error: "انتهت الجلسة — سجّل الدخول من جديد ثم أعد المحاولة" },
+      { status: 401 }
+    );
+  }
+
+  const { data: callerProfile } = await supabase
+    .from("profiles")
+    .select("role")
+    .eq("id", user.id)
+    .single();
+
+  if (callerProfile?.role !== "admin" && callerProfile?.role !== "specialist") {
+    return NextResponse.json(
+      { success: false, error: "ليست لديك صلاحية إرسال إشعارات التقييم" },
+      { status: 403 }
+    );
+  }
+
   if (!resend) {
     return NextResponse.json(
       { success: false, error: "خدمة البريد غير مهيأة على الخادم (RESEND_API_KEY مفقود)" },
@@ -15,7 +44,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Missing evaluationId" }, { status: 400 });
   }
 
-  const { data: evaluation, error } = await supabaseAdmin
+  const { data: evaluation, error } = await supabase
     .from("evaluations")
     .select("id, project_name, pr_number, evaluators (name, email)")
     .eq("id", evaluationId)
@@ -67,18 +96,18 @@ export async function POST(request: NextRequest) {
               </tr>
               <tr>
                 <td style="padding: 28px 24px;">
-                  <p style="font-size: 15px; color: #111827; margin: 0 0 16px;">مرحبًا <strong>${evaluator.name}</strong>،</p>
+                  <p style="font-size: 15px; color: #111827; margin: 0 0 16px;">مرحبًا <strong>${escapeHtml(evaluator.name)}</strong>،</p>
                   <p style="font-size: 14px; color: #374151; line-height: 1.8; margin: 0 0 20px;">
                     لديك <strong style="color: #0D4435;">طلب تقييم جديد</strong> بانتظارك في نظام قيّم، ونحتاج تعبئته في أقرب وقت.
                   </p>
                   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background: #F8FAFC; border: 1px solid #e5e7eb; border-radius: 10px; margin-bottom: 24px;">
                     <tr>
                       <td style="padding: 14px 16px; font-size: 12px; color: #6b7280;">المشروع</td>
-                      <td style="padding: 14px 16px; font-size: 13px; color: #111827; font-weight: 700; text-align: left;">${evaluation.project_name}</td>
+                      <td style="padding: 14px 16px; font-size: 13px; color: #111827; font-weight: 700; text-align: left;">${escapeHtml(evaluation.project_name)}</td>
                     </tr>
                     <tr>
                       <td style="padding: 14px 16px; font-size: 12px; color: #6b7280; border-top: 1px solid #e5e7eb;">رقم الطلب</td>
-                      <td style="padding: 14px 16px; font-size: 13px; color: #C5A059; font-weight: 800; text-align: left; border-top: 1px solid #e5e7eb;">${evaluation.pr_number}</td>
+                      <td style="padding: 14px 16px; font-size: 13px; color: #C5A059; font-weight: 800; text-align: left; border-top: 1px solid #e5e7eb;">${escapeHtml(evaluation.pr_number)}</td>
                     </tr>
                   </table>
                   <table role="presentation" cellpadding="0" cellspacing="0" style="margin: 0 auto;">

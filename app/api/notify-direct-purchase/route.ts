@@ -1,16 +1,69 @@
 import { NextRequest, NextResponse } from "next/server";
 import { resend, RESEND_FROM_EMAIL } from "@/lib/resend";
 import { supabaseAdmin } from "@/lib/supabase/admin";
+import { createClient } from "@/lib/supabase/server";
 import { isSecretaryRole } from "@/lib/direct-purchase-types";
+import { escapeHtml } from "@/lib/html";
+
+type RequestRow = Record<string, unknown>;
+
+// Every notification announces something that has already happened to the
+// request, so it only goes out while the request is really in the state the
+// message describes. Otherwise anyone able to open a request could make the
+// system mail a genuine-looking "approved" notice for one never approved.
+const ACTION_PRECONDITIONS: Record<string, (r: RequestRow) => boolean> = {
+  created: (r) => r.status === "pending_dept_manager",
+  pending_dept_manager: (r) => r.status === "pending_dept_manager",
+  dept_manager_approved: (r) =>
+    r.status === "pending_procurement_assign" && r.dept_manager_approval_status === "approved",
+  dept_manager_returned: (r) =>
+    r.status === "returned_to_requester" && r.dept_manager_approval_status === "returned",
+  dept_manager_rejected: (r) => r.status === "dept_manager_rejected",
+  referred_to_committee: (r) => r.status === "pending_committee_secretary",
+  minutes_submitted: (r) => r.status === "pending_committee_approval",
+  committee_completed: (r) =>
+    Boolean(r.committee_completed_at) &&
+    (r.status === "pending_executive_approval" || r.status === "rejected"),
+  executive_approval_requested: (r) => r.status === "pending_executive_approval",
+  executive_approved: (r) => r.status === "pending_closure" && r.executive_decision === "approved",
+  executive_rejected: (r) => r.status === "rejected" && r.executive_decision === "rejected",
+  request_closed: (r) => r.status === "approved",
+  returned_by_admin: (r) => r.status === "returned_to_requester" && Boolean(r.admin_notes),
+  admin_approved: (r) => r.status === "approved",
+  // The reminder resolves its recipient from whatever the status is now.
+  reminder: () => true,
+};
 
 export async function POST(request: NextRequest) {
   try {
+    // The caller has to be signed in, and the request is read through their
+    // own session so RLS decides whether they may touch it at all. The
+    // service-role client is kept only for looking up recipients (committee,
+    // admins, executives) the caller can't necessarily read themselves.
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (!user) {
+      const message = "انتهت الجلسة — سجّل الدخول من جديد ثم أعد المحاولة";
+      return NextResponse.json({ success: false, error: message, message }, { status: 401 });
+    }
+
     const { requestId, action = "created" } = await request.json();
     if (!requestId) {
       return NextResponse.json({ error: "Missing requestId" }, { status: 400 });
     }
 
-    const { data: reqData, error } = await supabaseAdmin
+    // Own keys only, so "constructor" and friends don't pass as an action.
+    const precondition = Object.hasOwn(ACTION_PRECONDITIONS, action)
+      ? ACTION_PRECONDITIONS[action]
+      : undefined;
+    if (!precondition) {
+      return NextResponse.json({ error: "Unknown notification action" }, { status: 400 });
+    }
+
+    const { data: reqData, error } = await supabase
       .from("direct_purchase_requests")
       .select("*")
       .eq("id", requestId)
@@ -18,6 +71,11 @@ export async function POST(request: NextRequest) {
 
     if (error || !reqData) {
       return NextResponse.json({ error: "Direct purchase request not found" }, { status: 404 });
+    }
+
+    if (!precondition(reqData)) {
+      const message = "لم يُرسل الإشعار لأن حالة الطلب الحالية لا تطابق نوعه";
+      return NextResponse.json({ success: false, error: message, message }, { status: 409 });
     }
 
     if (!resend) {
@@ -100,9 +158,9 @@ export async function POST(request: NextRequest) {
 
       subject = `إحالة طلب شراء مباشر إلى اللجنة: ${reqData.request_title}`;
       headerTitle = "إحالة طلب إلى لجنة الشراء المباشر";
-      bodyText = `تمت إحالة طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong> إلى لجنة الشراء المباشر بعد إتمام مراجعة أخصائي المشتريات <strong>${reqData.assigned_specialist_name || ""}</strong>، ويتطلب منكم بصفتكم أمين اللجنة تحديد أعضاء الاجتماع وإعداد محضر اللجنة وتوصيتها.${
+      bodyText = `تمت إحالة طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> إلى لجنة الشراء المباشر بعد إتمام مراجعة أخصائي المشتريات <strong>${escapeHtml(reqData.assigned_specialist_name) || ""}</strong>، ويتطلب منكم بصفتكم أمين اللجنة تحديد أعضاء الاجتماع وإعداد محضر اللجنة وتوصيتها.${
         reqData.specialist_notes
-          ? `<br/><br/><div style="padding: 12px 16px; background: #f8fafc; border-right: 4px solid #0D4435; border-radius: 8px; font-weight: 700; color: #334155;">ملاحظات الأخصائي: ${reqData.specialist_notes}</div>`
+          ? `<br/><br/><div style="padding: 12px 16px; background: #f8fafc; border-right: 4px solid #0D4435; border-radius: 8px; font-weight: 700; color: #334155;">ملاحظات الأخصائي: ${escapeHtml(reqData.specialist_notes)}</div>`
           : ""
       }`;
     }
@@ -127,13 +185,13 @@ export async function POST(request: NextRequest) {
 
       subject = `محضر لجنة الشراء المباشر بانتظار إقراركم: ${reqData.request_title}`;
       headerTitle = "محضر لجنة الشراء المباشر — بانتظار الإقرار";
-      bodyText = `قام أمين اللجنة باعتماد محضر اجتماع لجنة الشراء المباشر بشأن الطلب رقم <strong>${reqData.request_number}</strong>، ويتطلب اطلاعكم على المحضر وتوثيق إقراركم الإلكتروني عليه.<br/><br/><div style="padding: 12px 16px; background: ${
+      bodyText = `قام أمين اللجنة باعتماد محضر اجتماع لجنة الشراء المباشر بشأن الطلب رقم <strong>${escapeHtml(reqData.request_number)}</strong>، ويتطلب اطلاعكم على المحضر وتوثيق إقراركم الإلكتروني عليه.<br/><br/><div style="padding: 12px 16px; background: ${
         reqData.committee_recommendation === "approved" ? "#ecfdf5" : "#fef2f2"
       }; border-right: 4px solid ${
         reqData.committee_recommendation === "approved" ? "#059669" : "#ef4444"
       }; border-radius: 8px; font-weight: 700; color: #1e293b;">توصية اللجنة: ${
         reqData.committee_recommendation === "approved" ? "الموافقة على الشراء المباشر" : "عدم الموافقة"
-      }${reqData.committee_recommendation_reasons ? `<br/>المسوغات: ${reqData.committee_recommendation_reasons}` : ""}</div>`;
+      }${reqData.committee_recommendation_reasons ? `<br/>المسوغات: ${escapeHtml(reqData.committee_recommendation_reasons)}` : ""}</div>`;
     }
 
     if (action === "committee_completed") {
@@ -152,11 +210,11 @@ export async function POST(request: NextRequest) {
       const approved = reqData.committee_recommendation === "approved";
       subject = `قرار لجنة الشراء المباشر بشأن الطلب: ${reqData.request_title}`;
       headerTitle = "اكتمال قرار لجنة الشراء المباشر";
-      bodyText = `اكتملت إقرارات جميع أعضاء لجنة الشراء المباشر على محضر الاجتماع بشأن الطلب رقم <strong>${reqData.request_number}</strong>.<br/><br/><div style="padding: 12px 16px; background: ${
+      bodyText = `اكتملت إقرارات جميع أعضاء لجنة الشراء المباشر على محضر الاجتماع بشأن الطلب رقم <strong>${escapeHtml(reqData.request_number)}</strong>.<br/><br/><div style="padding: 12px 16px; background: ${
         approved ? "#ecfdf5" : "#fef2f2"
       }; border-right: 4px solid ${approved ? "#059669" : "#ef4444"}; border-radius: 8px; font-weight: 700; color: #1e293b;">قرار اللجنة: ${
         approved ? "الموافقة على الشراء المباشر" : "عدم الموافقة على الشراء المباشر"
-      }${reqData.committee_recommendation_reasons ? `<br/>المسوغات: ${reqData.committee_recommendation_reasons}` : ""}</div><br/>يرجى استكمال الإجراءات النظامية بناءً على قرار اللجنة.`;
+      }${reqData.committee_recommendation_reasons ? `<br/>المسوغات: ${escapeHtml(reqData.committee_recommendation_reasons)}` : ""}</div><br/>يرجى استكمال الإجراءات النظامية بناءً على قرار اللجنة.`;
     }
 
     // ---- Executive director stage -------------------------------------------
@@ -180,7 +238,7 @@ export async function POST(request: NextRequest) {
         ? "وقد دُرس الطلب من لجنة الشراء المباشر واكتملت إقرارات أعضائها على محضر الاجتماع."
         : "ولم يُحَل الطلب للجنة لأن تكلفته دون حد الخمسين ألف ريال، وقد اكتمل تدقيق أخصائي المشتريات له.";
 
-      bodyText = `طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong> بانتظار اطلاعكم وتوقيعكم بصفتكم المعتمد التنفيذي، ${routeNote}<br/><br/><div style="padding: 12px 16px; background: #F8FAFC; border-right: 4px solid #C5A059; border-radius: 8px; font-weight: 700; color: #1e293b;">المورد المقترح: ${reqData.vendor_name || "—"}<br/>التكلفة التقديرية: ${Number(reqData.estimated_cost || 0).toLocaleString()} ريال</div><br/>يمكنكم فتح ملف الطلب كاملاً بمرفقاته وإجراءاته من الرابط أدناه ثم توقيع الاعتماد.`;
+      bodyText = `طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> بانتظار اطلاعكم وتوقيعكم بصفتكم المعتمد التنفيذي، ${routeNote}<br/><br/><div style="padding: 12px 16px; background: #F8FAFC; border-right: 4px solid #C5A059; border-radius: 8px; font-weight: 700; color: #1e293b;">المورد المقترح: ${escapeHtml(reqData.vendor_name) || "—"}<br/>التكلفة التقديرية: ${Number(reqData.estimated_cost || 0).toLocaleString()} ريال</div><br/>يمكنكم فتح ملف الطلب كاملاً بمرفقاته وإجراءاته من الرابط أدناه ثم توقيع الاعتماد.`;
     }
 
     if (action === "executive_approved") {
@@ -196,9 +254,9 @@ export async function POST(request: NextRequest) {
 
       subject = `اعتماد المدير العام التنفيذي للطلب: ${reqData.request_title}`;
       headerTitle = "اعتماد المدير العام التنفيذي";
-      bodyText = `اعتمد <strong>${reqData.executive_approver_name || "المدير العام التنفيذي"}</strong> طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong>.${
+      bodyText = `اعتمد <strong>${escapeHtml(reqData.executive_approver_name) || "المدير العام التنفيذي"}</strong> طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong>.${
         reqData.executive_notes
-          ? `<br/><br/><div style="padding: 12px 16px; background: #F8FAFC; border-right: 4px solid #C5A059; border-radius: 8px; font-weight: 700; color: #1e293b;">ملاحظات المعتمد: ${reqData.executive_notes}</div>`
+          ? `<br/><br/><div style="padding: 12px 16px; background: #F8FAFC; border-right: 4px solid #C5A059; border-radius: 8px; font-weight: 700; color: #1e293b;">ملاحظات المعتمد: ${escapeHtml(reqData.executive_notes)}</div>`
           : ""
       }<br/><br/>الطلب الآن بانتظار الإقفال من إدارة المشتريات والعقود بعد التأكد من اكتمال إجراءاته ومستنداته.`;
     }
@@ -212,7 +270,7 @@ export async function POST(request: NextRequest) {
 
       subject = `عدم اعتماد طلب الشراء المباشر: ${reqData.request_title}`;
       headerTitle = "عدم اعتماد المدير العام التنفيذي";
-      bodyText = `نود إفادتكم بأن طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong> لم يُعتمد من <strong>${reqData.executive_approver_name || "المدير العام التنفيذي"}</strong>.<br/><br/><div style="padding: 12px 16px; background: #fef2f2; border-right: 4px solid #ef4444; border-radius: 8px; font-weight: 700; color: #991b1b;">أسباب عدم الاعتماد: ${reqData.executive_notes || "غير مذكورة"}</div>`;
+      bodyText = `نود إفادتكم بأن طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> لم يُعتمد من <strong>${escapeHtml(reqData.executive_approver_name) || "المدير العام التنفيذي"}</strong>.<br/><br/><div style="padding: 12px 16px; background: #fef2f2; border-right: 4px solid #ef4444; border-radius: 8px; font-weight: 700; color: #991b1b;">أسباب عدم الاعتماد: ${escapeHtml(reqData.executive_notes) || "غير مذكورة"}</div>`;
     }
 
     if (action === "request_closed") {
@@ -224,9 +282,9 @@ export async function POST(request: NextRequest) {
 
       subject = `اكتمال واعتماد طلب الشراء المباشر: ${reqData.request_title}`;
       headerTitle = "اكتمال إجراءات الطلب";
-      bodyText = `اكتملت إجراءات طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong> واعتُمد من <strong>${reqData.executive_approver_name || "المدير العام التنفيذي"}</strong>، ثم أُقفل من إدارة المشتريات والعقود.${
+      bodyText = `اكتملت إجراءات طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> واعتُمد من <strong>${escapeHtml(reqData.executive_approver_name) || "المدير العام التنفيذي"}</strong>، ثم أُقفل من إدارة المشتريات والعقود.${
         reqData.closure_notes
-          ? `<br/><br/><div style="padding: 12px 16px; background: #ecfdf5; border-right: 4px solid #059669; border-radius: 8px; font-weight: 700; color: #065f46;">ملاحظات الإقفال: ${reqData.closure_notes}</div>`
+          ? `<br/><br/><div style="padding: 12px 16px; background: #ecfdf5; border-right: 4px solid #059669; border-radius: 8px; font-weight: 700; color: #065f46;">ملاحظات الإقفال: ${escapeHtml(reqData.closure_notes)}</div>`
           : ""
       }`;
     }
@@ -236,7 +294,7 @@ export async function POST(request: NextRequest) {
       targetName = reqData.requester_name;
       subject = `إرجاع طلب الشراء المباشر للتعديل: ${reqData.request_title}`;
       headerTitle = "إرجاع الطلب للتعديل";
-      bodyText = `أرجع مدير المشتريات والعقود طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong> لإجراء التعديلات المطلوبة.<br/><br/><div style="padding: 12px 16px; background: #fffbeb; border-right: 4px solid #f59e0b; border-radius: 8px; font-weight: 700; color: #92400e; white-space: pre-line;">${reqData.admin_notes || "يرجى مراجعة وتحديث بيانات الطلب"}</div>`;
+      bodyText = `أرجع مدير المشتريات والعقود طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> لإجراء التعديلات المطلوبة.<br/><br/><div style="padding: 12px 16px; background: #fffbeb; border-right: 4px solid #f59e0b; border-radius: 8px; font-weight: 700; color: #92400e; white-space: pre-line;">${escapeHtml(reqData.admin_notes) || "يرجى مراجعة وتحديث بيانات الطلب"}</div>`;
     }
 
     if (action === "reminder") {
@@ -295,7 +353,7 @@ export async function POST(request: NextRequest) {
 
       subject = `تذكير بطلب شراء مباشر بانتظار إجراءكم: ${reqData.request_title}`;
       headerTitle = "تذكير بإجراء مطلوب";
-      bodyText = `هذا تذكير بأن طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong> ما زال بانتظار إجراءكم، ولم يُتخذ بشأنه قرار حتى الآن. نأمل الاطلاع عليه في أقرب وقت.`;
+      bodyText = `هذا تذكير بأن طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> ما زال بانتظار إجراءكم، ولم يُتخذ بشأنه قرار حتى الآن. نأمل الاطلاع عليه في أقرب وقت.`;
     }
 
     if (action === "created" || action === "pending_dept_manager") {
@@ -303,31 +361,31 @@ export async function POST(request: NextRequest) {
       targetName = reqData.dept_manager_name || "مدير الإدارة";
       subject = `طلب اعتماد مبرر شراء مباشر جديد: ${reqData.request_title}`;
       headerTitle = "طلب اعتماد مبرر شراء مباشر";
-      bodyText = `قام الموظف <strong>${reqData.requester_name}</strong> برفع مبرر شراء مباشر جديد ويتطلب مراجعتكم واعتمادكم للمضي قدماً في إجراءات الشراء.`;
+      bodyText = `قام الموظف <strong>${escapeHtml(reqData.requester_name)}</strong> برفع مبرر شراء مباشر جديد ويتطلب مراجعتكم واعتمادكم للمضي قدماً في إجراءات الشراء.`;
     } else if (action === "dept_manager_approved") {
       targetEmail = reqData.requester_email;
       targetName = reqData.requester_name;
       subject = `تمت موافقة مدير الإدارة على طلبك: ${reqData.request_title}`;
       headerTitle = "موافقة مدير الإدارة";
-      bodyText = `تمت الموافقة على طلبك من قِبل مدير الإدارة <strong>${reqData.dept_manager_name || ""}</strong> وتم تحويل الطلب إلى إدارة المشتريات والعقود للدراسة والتدقيق.`;
+      bodyText = `تمت الموافقة على طلبك من قِبل مدير الإدارة <strong>${escapeHtml(reqData.dept_manager_name) || ""}</strong> وتم تحويل الطلب إلى إدارة المشتريات والعقود للدراسة والتدقيق.`;
     } else if (action === "dept_manager_returned") {
       targetEmail = reqData.requester_email;
       targetName = reqData.requester_name;
       subject = `إرجاع طلب الشراء المباشر للتعديل: ${reqData.request_title}`;
       headerTitle = "إرجاع الطلب للتعديل";
-      bodyText = `قام مدير الإدارة <strong>${reqData.dept_manager_name || ""}</strong> بإرجاع طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong> لإجراء التعديلات التالية:<br/><br/><div style="padding: 12px 16px; background: #fffbeb; border-right: 4px solid #f59e0b; border-radius: 8px; font-weight: 700; color: #92400e;">${reqData.dept_manager_notes || "يرجى مراجعة وتحديث مبررات الطلب"}</div>`;
+      bodyText = `قام مدير الإدارة <strong>${escapeHtml(reqData.dept_manager_name) || ""}</strong> بإرجاع طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> لإجراء التعديلات التالية:<br/><br/><div style="padding: 12px 16px; background: #fffbeb; border-right: 4px solid #f59e0b; border-radius: 8px; font-weight: 700; color: #92400e;">${escapeHtml(reqData.dept_manager_notes) || "يرجى مراجعة وتحديث مبررات الطلب"}</div>`;
     } else if (action === "dept_manager_rejected") {
       targetEmail = reqData.requester_email;
       targetName = reqData.requester_name;
       subject = `عدم الموافقة على طلب الشراء المباشر: ${reqData.request_title}`;
       headerTitle = "رفض مبرر الشراء المباشر";
-      bodyText = `نود إفادتكم بأنه تم رفض طلب الشراء المباشر رقم <strong>${reqData.request_number}</strong> من قِبل مدير الإدارة.<br/><br/><div style="padding: 12px 16px; background: #fef2f2; border-right: 4px solid #ef4444; border-radius: 8px; font-weight: 700; color: #991b1b;">أسباب وتبريرات الرفض: ${reqData.dept_manager_notes || "غير معتمد"}</div>`;
+      bodyText = `نود إفادتكم بأنه تم رفض طلب الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> من قِبل مدير الإدارة.<br/><br/><div style="padding: 12px 16px; background: #fef2f2; border-right: 4px solid #ef4444; border-radius: 8px; font-weight: 700; color: #991b1b;">أسباب وتبريرات الرفض: ${escapeHtml(reqData.dept_manager_notes) || "غير معتمد"}</div>`;
     } else if (action === "admin_approved") {
       targetEmail = reqData.requester_email;
       targetName = reqData.requester_name;
       subject = `تم الاعتماد النهائي للطلب: ${reqData.request_title}`;
       headerTitle = "الاعتماد النهائي لمبرر الشراء المباشر";
-      bodyText = `نود إفادتكم بأنه تم الاعتماد النهائي لمبرر الشراء المباشر رقم <strong>${reqData.request_number}</strong> بنجاح.`;
+      bodyText = `نود إفادتكم بأنه تم الاعتماد النهائي لمبرر الشراء المباشر رقم <strong>${escapeHtml(reqData.request_number)}</strong> بنجاح.`;
     }
 
     if (!targetEmail) {
@@ -349,7 +407,7 @@ export async function POST(request: NextRequest) {
             </tr>
             <tr>
               <td style="padding: 32px 24px;">
-                <p style="font-size: 15px; color: #111827; font-weight: 700; margin: 0 0 16px;">مرحباً <strong>${targetName}</strong>،</p>
+                <p style="font-size: 15px; color: #111827; font-weight: 700; margin: 0 0 16px;">مرحباً <strong>${escapeHtml(targetName)}</strong>،</p>
                 <p style="font-size: 13px; color: #374151; line-height: 1.8; margin: 0 0 24px;">
                   ${bodyText}
                 </p>
@@ -357,11 +415,11 @@ export async function POST(request: NextRequest) {
                 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background: #F8FAFC; border: 1px solid #e2e8f0; border-radius: 12px; margin-bottom: 24px;">
                   <tr>
                     <td style="padding: 12px 16px; font-size: 12px; color: #64748b; font-weight: 700;">رقم الطلب</td>
-                    <td style="padding: 12px 16px; font-size: 13px; color: #0D4435; font-weight: 900; text-align: left;">${reqData.request_number}</td>
+                    <td style="padding: 12px 16px; font-size: 13px; color: #0D4435; font-weight: 900; text-align: left;">${escapeHtml(reqData.request_number)}</td>
                   </tr>
                   <tr>
                     <td style="padding: 12px 16px; font-size: 12px; color: #64748b; font-weight: 700; border-top: 1px solid #e2e8f0;">عنوان الطلب</td>
-                    <td style="padding: 12px 16px; font-size: 13px; color: #1e293b; font-weight: 800; text-align: left; border-top: 1px solid #e2e8f0;">${reqData.request_title}</td>
+                    <td style="padding: 12px 16px; font-size: 13px; color: #1e293b; font-weight: 800; text-align: left; border-top: 1px solid #e2e8f0;">${escapeHtml(reqData.request_title)}</td>
                   </tr>
                   <tr>
                     <td style="padding: 12px 16px; font-size: 12px; color: #64748b; font-weight: 700; border-top: 1px solid #e2e8f0;">التكلفة التقديرية</td>
@@ -369,7 +427,7 @@ export async function POST(request: NextRequest) {
                   </tr>
                   <tr>
                     <td style="padding: 12px 16px; font-size: 12px; color: #64748b; font-weight: 700; border-top: 1px solid #e2e8f0;">صاحب الطلب</td>
-                    <td style="padding: 12px 16px; font-size: 13px; color: #1e293b; font-weight: 700; text-align: left; border-top: 1px solid #e2e8f0;">${reqData.requester_name} (${reqData.department || ""})</td>
+                    <td style="padding: 12px 16px; font-size: 13px; color: #1e293b; font-weight: 700; text-align: left; border-top: 1px solid #e2e8f0;">${escapeHtml(reqData.requester_name)} (${escapeHtml(reqData.department) || ""})</td>
                   </tr>
                 </table>
 
@@ -399,13 +457,12 @@ export async function POST(request: NextRequest) {
         {
           success: false,
           error: sendResult.error.message || "تعذّر إرسال البريد",
-          to: targetEmail,
         },
         { status: 502 }
       );
     }
 
-    return NextResponse.json({ success: true, sendResult });
+    return NextResponse.json({ success: true });
   } catch (err: any) {
     console.error("Direct purchase notification error:", err);
     return NextResponse.json({ error: err?.message || "Failed to send notification" }, { status: 500 });
