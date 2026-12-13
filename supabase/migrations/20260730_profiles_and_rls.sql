@@ -187,6 +187,13 @@ $$;
 -- policy"). These helpers run as the table owner, so the lookups inside them
 -- skip RLS and the loop never starts. They only ever answer for the caller
 -- (auth.uid()), so exposing them reveals nothing the caller can't already see.
+--
+-- Emails are compared trimmed and lower-cased (finding #12): Azure may report
+-- the account as "Name.Surname@mngdp.com" while the evaluator was typed in
+-- lower case. Existing evaluator rows are deliberately not rewritten to
+-- normalise them: submissions are keyed by the evaluator's position in the
+-- list (finding #20), and updating a row can change the order the rows come
+-- back in.
 create or replace function public.is_listed_evaluator(eval_id uuid)
 returns boolean
 language sql
@@ -197,7 +204,7 @@ as $$
     select 1 from public.evaluators e
     join public.profiles p on p.id = auth.uid()
     where e.evaluation_id = eval_id
-      and e.email = p.email
+      and lower(btrim(e.email)) = lower(btrim(p.email))
   );
 $$;
 
@@ -259,6 +266,79 @@ create policy "owner can update" on public.evaluations
 drop policy if exists "admin can delete" on public.evaluations;
 create policy "admin can delete" on public.evaluations
   for delete to authenticated using (public.is_admin());
+
+-- Evaluator submissions (app/api/public-eval/[id]/submit). The route used to
+-- read item_evaluations, add the caller's entry and write the whole object
+-- back, so two evaluators submitting at the same moment could each wipe out
+-- the other's entry (finding #9). This locks the request row and merges only
+-- the one entry, so simultaneous submissions are applied one after the other.
+-- Returns the request's status afterwards; 'APPROVED' means nothing was
+-- written. A request that doesn't exist raises no_data_found.
+-- It takes the evaluator index on trust — the route checks the caller's
+-- session against that index first and then calls this with the service_role
+-- key — so nobody else may execute it.
+create or replace function public.submit_evaluator_entry(
+  p_evaluation_id uuid,
+  p_index int,
+  p_entry jsonb
+)
+returns text
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  v_status text;
+  v_items jsonb;
+  v_count int;
+begin
+  select status, coalesce(item_evaluations, '{}'::jsonb)
+  into v_status, v_items
+  from public.evaluations
+  where id = p_evaluation_id
+  for update;
+
+  if not found then
+    raise exception 'evaluation % not found', p_evaluation_id using errcode = 'no_data_found';
+  end if;
+
+  if v_status = 'APPROVED' then
+    return v_status;
+  end if;
+
+  -- The app treats item_evaluations as an object keyed "0", "1", ...; turn
+  -- anything else into that shape so the merge below can't nest or append.
+  if jsonb_typeof(v_items) = 'array' then
+    select coalesce(jsonb_object_agg((t.ord - 1)::text, t.elem), '{}'::jsonb)
+    into v_items
+    from jsonb_array_elements(v_items) with ordinality as t(elem, ord)
+    where t.elem <> 'null'::jsonb;
+  elsif jsonb_typeof(v_items) <> 'object' then
+    v_items := '{}'::jsonb;
+  end if;
+
+  v_items := v_items || jsonb_build_object(p_index::text, p_entry);
+
+  -- Same rule the route applied: once every evaluator slot has an entry, a
+  -- request still in preparation becomes EVALUATED.
+  select count(*) into v_count from public.evaluators where evaluation_id = p_evaluation_id;
+  if v_status in ('PENDING', 'قيد التجهيز')
+     and not exists (
+       select 1 from generate_series(0, greatest(v_count, 1) - 1) as s(i)
+       where not (v_items ? s.i::text)
+     ) then
+    v_status := 'EVALUATED';
+  end if;
+
+  update public.evaluations
+  set item_evaluations = v_items, status = v_status
+  where id = p_evaluation_id;
+
+  return v_status;
+end;
+$$;
+
+revoke execute on function public.submit_evaluator_entry(uuid, int, jsonb) from public, anon, authenticated;
+grant execute on function public.submit_evaluator_entry(uuid, int, jsonb) to service_role;
 
 -- Child tables: every rule follows the parent request.
 do $$

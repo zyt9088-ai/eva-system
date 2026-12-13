@@ -70,7 +70,7 @@ begin
     where ev.created_by is distinct from v_spec
       and not exists (
         select 1 from public.evaluators e
-        where e.evaluation_id = ev.id and e.email = v_spec_email
+        where e.evaluation_id = ev.id and lower(btrim(e.email)) = lower(btrim(v_spec_email))
       )
     order by ev.created_at desc limit 1;
   end if;
@@ -78,18 +78,18 @@ begin
   select p.id, p.email into v_emp, v_emp_email
   from public.profiles p
   where p.role = 'employee'
-    and exists (select 1 from public.evaluators e where e.email = p.email)
+    and exists (select 1 from public.evaluators e where lower(btrim(e.email)) = lower(btrim(p.email)))
   limit 1;
 
   if v_emp is not null then
     select e.evaluation_id into v_emp_eval from public.evaluators e
-    where e.email = v_emp_email limit 1;
+    where lower(btrim(e.email)) = lower(btrim(v_emp_email)) limit 1;
   end if;
 
   select p.id into v_idle
   from public.profiles p
   where p.role = 'employee'
-    and not exists (select 1 from public.evaluators e where e.email = p.email)
+    and not exists (select 1 from public.evaluators e where lower(btrim(e.email)) = lower(btrim(p.email)))
   limit 1;
 
   -- 2) زائر بدون تسجيل دخول ---------------------------------------------------
@@ -138,7 +138,7 @@ begin
     insert into _rls_test values (4, 'المقيّم يشوف الطلبات اللي هو فيها فقط', '⏭️ ما فيه موظف مسجّل كمقيّم');
   else
     select count(distinct e.evaluation_id) into v_expected
-    from public.evaluators e where e.email = v_emp_email;
+    from public.evaluators e where lower(btrim(e.email)) = lower(btrim(v_emp_email));
     v_a := null; v_b := null;
     begin
       perform set_config('request.jwt.claims', json_build_object('sub', v_emp, 'role', 'authenticated')::text, true);
@@ -150,7 +150,7 @@ begin
       select count(*) into v_b from unnest(v_ids) as x(id)
       where not exists (
         select 1 from public.evaluators e
-        where e.evaluation_id = x.id and e.email = v_emp_email
+        where e.evaluation_id = x.id and lower(btrim(e.email)) = lower(btrim(v_emp_email))
       );
       insert into _rls_test values (4, 'المقيّم يشوف الطلبات اللي هو فيها فقط',
         case when v_a = v_expected and v_b = 0 then format('✅ يشوف %s من %s', v_a, v_expected)
@@ -185,7 +185,7 @@ begin
     where ev.created_by = v_spec
        or exists (
          select 1 from public.evaluators e
-         where e.evaluation_id = ev.id and e.email = v_spec_email
+         where e.evaluation_id = ev.id and lower(btrim(e.email)) = lower(btrim(v_spec_email))
        );
     v_a := null; v_b := null;
     begin
@@ -199,7 +199,7 @@ begin
       where not exists (select 1 from public.evaluations ev where ev.id = x.id and ev.created_by = v_spec)
         and not exists (
           select 1 from public.evaluators e
-          where e.evaluation_id = x.id and e.email = v_spec_email
+          where e.evaluation_id = x.id and lower(btrim(e.email)) = lower(btrim(v_spec_email))
         );
       insert into _rls_test values (6, 'الأخصائي يشوف طلباته واللي هو مقيّم فيها فقط',
         case when v_a = v_expected and v_b = 0 then format('✅ يشوف %s من %s', v_a, v_expected)
@@ -298,6 +298,33 @@ begin
         insert into _rls_test values (10, 'الأخصائي ما يقدر ينقل ملكية طلبه', '❌ قدر (وانلغى)');
       when others then
         insert into _rls_test values (10, 'الأخصائي ما يقدر ينقل ملكية طلبه', '⚠️ ' || sqlerrm);
+    end;
+  end if;
+
+  -- 11) دالة تسليم التقييم للسيرفر فقط ----------------------------------------
+  -- تثق برقم المقيّم اللي يوصلها، فلو قدر أي مستخدم يستدعيها مباشرة بيقدر
+  -- يسلّم تقييم باسم غيره.
+  v_tmp := coalesce(v_emp, v_idle, v_spec);
+  if v_tmp is null then
+    insert into _rls_test values (11, 'المستخدم ما يقدر يستدعي دالة تسليم التقييم مباشرة', '⏭️ ما فيه مستخدم');
+  else
+    begin
+      perform set_config('request.jwt.claims', json_build_object('sub', v_tmp, 'role', 'authenticated')::text, true);
+      perform set_config('request.jwt.claim.sub', v_tmp::text, true);
+      set local role authenticated;
+      perform public.submit_evaluator_entry(
+        coalesce(v_emp_eval, v_own, '00000000-0000-0000-0000-000000000000'::uuid), 0, '{}'::jsonb
+      );
+      raise exception using errcode = 'QTRLB';
+    exception
+      when insufficient_privilege then
+        insert into _rls_test values (11, 'المستخدم ما يقدر يستدعي دالة تسليم التقييم مباشرة', '✅ ممنوع');
+      when sqlstate 'QTRLB' or no_data_found then
+        insert into _rls_test values (11, 'المستخدم ما يقدر يستدعي دالة تسليم التقييم مباشرة', '❌ قدر يستدعيها (وانلغى)');
+      when undefined_function then
+        insert into _rls_test values (11, 'المستخدم ما يقدر يستدعي دالة تسليم التقييم مباشرة', '❌ الدالة مو موجودة: الملف ما انشغّل');
+      when others then
+        insert into _rls_test values (11, 'المستخدم ما يقدر يستدعي دالة تسليم التقييم مباشرة', '⚠️ ' || sqlerrm);
     end;
   end if;
 

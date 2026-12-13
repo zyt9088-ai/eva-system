@@ -557,7 +557,8 @@ export const CreateEvalModal = (props: any) => {
                                     </div>
                                     <div>
                                       <label className="text-[11px] font-bold text-gray-500 mb-1.5 block text-right">
-                                        البريد (اختياري)
+                                        البريد الإلكتروني{" "}
+                                        <span className="text-red-500">*</span>
                                       </label>
                                       <input
                                         type="email"
@@ -570,6 +571,7 @@ export const CreateEvalModal = (props: any) => {
                                             e.target.value,
                                           )
                                         }
+                                        required
                                         dir="ltr"
                                         placeholder="email@ladun.com"
                                       />

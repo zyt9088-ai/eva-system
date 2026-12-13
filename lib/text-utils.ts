@@ -31,6 +31,14 @@ export const cleanPastedMultiline = (value?: string | null): string =>
     .join("\n")
     .trim();
 
+/**
+ * An email as it is stored and compared: invisible marks stripped, trimmed
+ * and lower-cased. Evaluator emails are matched against the signed-in
+ * account, which Azure may report in a different case than was typed.
+ */
+export const normalizeEmail = (value?: string | null): string =>
+  (value ?? "").replace(INVISIBLE_CHARS, "").trim().toLowerCase();
+
 // An Arabic word longer than this without a single space is not something a
 // person types — it's two or more words fused by a PDF extractor. Real Arabic
 // words top out well below it, so the check doesn't fire on ordinary input.

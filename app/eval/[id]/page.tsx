@@ -13,6 +13,7 @@ import { AppFooter } from "@/components/layout/app-footer";
 import { EvaluationForm } from "@/components/features/evaluations/public/evaluation-form";
 import { ApprovedScreen, PendingReviewScreen, AlreadySubmittedScreen } from "@/components/features/evaluations/public/status-screens";
 import { LoadingScreen } from "@/components/ui/loading-screen";
+import { normalizeEmail } from "@/lib/text-utils";
 
 // This route is gated by proxy.ts — only an authenticated session ever
 // reaches this component, so the app's normal header/footer/back-link
@@ -88,7 +89,7 @@ export default function PublicEvalPage({ params }: { params: any }) {
   }
 
   const matchedIndex = data.myEmail
-    ? data.evaluators?.findIndex((e: any) => e.email === data.myEmail)
+    ? data.evaluators?.findIndex((e: any) => normalizeEmail(e.email) === normalizeEmail(data.myEmail))
     : -1;
 
   const mySubmission = matchedIndex !== -1 ? data.itemEvaluations?.[matchedIndex] : undefined;

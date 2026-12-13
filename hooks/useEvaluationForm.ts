@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { toast } from "sonner";
+import { normalizeEmail } from "@/lib/text-utils";
 
 export function useEvaluationForm(evaluations: any[], setEvaluations: any, saveEvaluation: any) {
   const [form, setForm] = useState({
@@ -181,12 +182,41 @@ export function useEvaluationForm(evaluations: any[], setEvaluations: any, saveE
     setStep(2);
   };
 
+  // An evaluator is found by email (/my-tasks, /eval/[id], the notification),
+  // and each submission is stored under the evaluator's position in this
+  // list, so every evaluator needs an email and the same person can't appear
+  // twice: the second slot would never be filled and the request would never
+  // reach EVALUATED (finding #12). Emails are saved trimmed and lower-cased.
+  const prepareEvaluators = () => {
+    const evaluators = form.evaluators
+      .filter((ev) => ev.name.trim())
+      .map((ev) => ({ ...ev, email: normalizeEmail(ev.email) }));
+
+    const missing = evaluators.find((ev) => !ev.email);
+    if (missing) {
+      toast.error(`يرجى إدخال البريد الإلكتروني للمقيّم: ${missing.name.trim()}`);
+      return null;
+    }
+
+    const duplicate = evaluators.find(
+      (ev, i) => evaluators.findIndex((other) => other.email === ev.email) !== i,
+    );
+    if (duplicate) {
+      toast.error(`البريد ${duplicate.email} مكرر في قائمة المقيّمين — لا يمكن إضافة نفس المقيّم مرتين`);
+      return null;
+    }
+
+    return evaluators;
+  };
+
   const handleFinalSave = (e: any) => {
     e.preventDefault();
     if (rejectBadEvfWeights()) {
       setStep(1);
       return;
     }
+    const evaluators = prepareEvaluators();
+    if (!evaluators) return;
     if (editingEval) {
       const updatedEntry = {
         ...editingEval,
@@ -196,7 +226,7 @@ export function useEvaluationForm(evaluations: any[], setEvaluations: any, saveE
         vendors: form.vendors.filter((v) => v.name.trim()),
         evaluatedItems: form.type === "GENERAL" ? form.evaluatedItems.filter(i => i.trim()) : [],
         evfCriteria: form.type === "EVF" ? form.evfCriteria : [],
-        evaluators: form.evaluators.filter((ev) => ev.name.trim()),
+        evaluators,
       };
       saveEvaluation(updatedEntry, true);
     } else {
@@ -208,7 +238,7 @@ export function useEvaluationForm(evaluations: any[], setEvaluations: any, saveE
         type: form.type,
         evaluatedItems: form.type === "GENERAL" ? form.evaluatedItems.filter(i => i.trim()) : [],
         evfCriteria: form.type === "EVF" ? form.evfCriteria : [],
-        evaluators: form.evaluators.filter((ev) => ev.name.trim()),
+        evaluators,
         status: "قيد التجهيز",
         itemEvaluations: {},
       };

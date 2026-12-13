@@ -6,6 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ClipboardList, CheckCircle2, ArrowLeft, Inbox, Plus, FileText } from "lucide-react";
 import { supabase } from "@/lib/supabase/client";
 import { mapEvaluationRow } from "@/lib/evaluation-utils";
+import { normalizeEmail } from "@/lib/text-utils";
 import { AppHeader } from "@/components/layout/app-header";
 import { LoadingScreen } from "@/components/ui/loading-screen";
 import { CreateDirectPurchaseModal } from "@/components/features/direct-purchase/create-direct-purchase-modal";
@@ -21,12 +22,20 @@ export default function MyTasksPage() {
       } = await supabase.auth.getUser();
       if (!user?.email) return { pending: [], completed: [] };
 
-      const { data: myEvaluatorRows } = await supabase
+      // Evaluator emails are matched ignoring case and stray spaces: Azure
+      // may report the account as "Name.Surname@mngdp.com" while the
+      // evaluator was typed in lower case. ilike does the case part; wrapping
+      // it in % lets older rows saved with spaces through, and the exact
+      // comparison after it drops anything else the pattern let in (an "_"
+      // in an address is a one-character wildcard to ilike).
+      const myEmail = normalizeEmail(user.email);
+      const { data: candidateRows } = await supabase
         .from("evaluators")
-        .select("evaluation_id")
-        .eq("email", user.email);
+        .select("evaluation_id, email")
+        .ilike("email", `%${myEmail}%`);
+      const myEvaluatorRows = (candidateRows || []).filter((r) => normalizeEmail(r.email) === myEmail);
 
-      const evaluationIds = [...new Set((myEvaluatorRows || []).map((r) => r.evaluation_id))];
+      const evaluationIds = [...new Set(myEvaluatorRows.map((r) => r.evaluation_id))];
       if (evaluationIds.length === 0) return { pending: [], completed: [] };
 
       const { data: rows } = await supabase
@@ -47,7 +56,7 @@ export default function MyTasksPage() {
       const completed: any[] = [];
 
       (rows || []).map(mapEvaluationRow).forEach((ev: any) => {
-        const myIndex = ev.evaluators.findIndex((e: any) => e.email === user.email);
+        const myIndex = ev.evaluators.findIndex((e: any) => normalizeEmail(e.email) === myEmail);
         const isDone = ev.itemEvaluations?.[myIndex] !== undefined;
         const entry = { ...ev, myIndex };
         if (isDone || ev.status === "APPROVED") {

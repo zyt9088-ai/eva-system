@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { supabaseAdmin } from "@/lib/supabase/admin";
+import { normalizeEmail } from "@/lib/text-utils";
 
 export async function POST(
   request: Request,
@@ -29,7 +30,7 @@ export async function POST(
 
   const { data: evaluation, error: fetchError } = await supabase
     .from("evaluations")
-    .select("status, item_evaluations, evaluators (email)")
+    .select("status, evaluators (email)")
     .eq("id", id)
     .maybeSingle();
 
@@ -37,8 +38,10 @@ export async function POST(
     return NextResponse.json({ error: "Evaluation not found" }, { status: 404 });
   }
 
+  // Case and stray spaces don't count: Azure may report the account as
+  // "Name.Surname@mngdp.com" while the evaluator was typed in lower case.
   const matchedEvaluator = (evaluation.evaluators as any[])?.[evaluatorIndex];
-  if (!matchedEvaluator || matchedEvaluator.email !== user.email) {
+  if (!matchedEvaluator || normalizeEmail(matchedEvaluator.email) !== normalizeEmail(user.email)) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
@@ -46,30 +49,27 @@ export async function POST(
     return NextResponse.json({ error: "Evaluation already approved" }, { status: 409 });
   }
 
-  const allEvaluations = evaluation.item_evaluations || {};
-  allEvaluations[evaluatorIndex] = {
-    evals: evaluations,
-    timestamp: new Date().toISOString(),
-    declaration: "تم الإقرار إلكترونياً",
-  };
-
-  const evaluatorsCount = evaluation.evaluators?.length || 1;
-  const isEveryoneDone = Array.from({ length: evaluatorsCount }).every(
-    (_, idx) => allEvaluations[idx] !== undefined
-  );
-
-  let overallStatus = evaluation.status;
-  if (isEveryoneDone && (overallStatus === "PENDING" || overallStatus === "قيد التجهيز")) {
-    overallStatus = "EVALUATED";
-  }
-
-  const { error: updateError } = await supabaseAdmin
-    .from("evaluations")
-    .update({ status: overallStatus, item_evaluations: allEvaluations })
-    .eq("id", id);
+  // The merge happens in the database under a row lock, so two evaluators
+  // submitting at the same moment can't overwrite each other's entry the way
+  // read-modify-write here used to. The function also moves the request to
+  // EVALUATED once every evaluator has submitted.
+  const { data: newStatus, error: updateError } = await supabaseAdmin.rpc("submit_evaluator_entry", {
+    p_evaluation_id: id,
+    p_index: evaluatorIndex,
+    p_entry: {
+      evals: evaluations,
+      timestamp: new Date().toISOString(),
+      declaration: "تم الإقرار إلكترونياً",
+    },
+  });
 
   if (updateError) {
     return NextResponse.json({ error: "Failed to save evaluation" }, { status: 500 });
+  }
+
+  // Approved between the check above and the locked write: nothing was saved.
+  if (newStatus === "APPROVED") {
+    return NextResponse.json({ error: "Evaluation already approved" }, { status: 409 });
   }
 
   return NextResponse.json({ success: true });
